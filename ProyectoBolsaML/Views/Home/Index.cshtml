@@ -55,7 +55,7 @@
                 <div class="card text-dark bg-light mb-3 border-secondary">
                     <div class="card-body">
                         <h5 class="card-title">Estabilidad Global (VIX)</h5>
-                        <h3 class="mb-0">@Model.Prediction.GlobalVolatilityVIX.ToString("0.00")</h3>
+                        <h3 class="mb-0">@(Model.Prediction.GlobalVolatilityVIX.HasValue ? Model.Prediction.GlobalVolatilityVIX.Value.ToString("0.00") : "N/D")</h3>
                         <small class="@(Model.Prediction.GlobalVolatilityVIX > 25 ? "text-danger fw-bold" : "")">
                             @Model.Prediction.GlobalStabilityStatus
                         </small>
@@ -161,7 +161,8 @@
 
             connection.on("ReceivePriceUpdate", function (ticker, newPrice) {
 
-                if(ticker === '@Model.Ticker') {
+                const currentTicker = @Html.Raw(Newtonsoft.Json.JsonConvert.SerializeObject(Model.Ticker ?? string.Empty));
+                if (ticker === currentTicker) {
                     console.log("¡Actualización en vivo!: " + newPrice);
 
                     document.querySelector("h5").innerText = "Precio Actual: $" + newPrice.toFixed(2) + " (EN VIVO)";

@@ -1,4 +1,5 @@
-﻿using Newtonsoft.Json.Linq;
+﻿using Microsoft.Extensions.Logging;
+using Newtonsoft.Json.Linq;
 using ProyectoBolsaML.Models;
 using ProyectoBolsaML.Services.Interfaces;
 
@@ -7,33 +8,67 @@ namespace ProyectoBolsaML.Services
     public class YahooFinanceService : IStockDataService
     {
         private readonly HttpClient _httpClient;
+        private readonly ILogger<YahooFinanceService> _logger;
 
-        public YahooFinanceService(HttpClient httpClient)
+        public YahooFinanceService(HttpClient httpClient, ILogger<YahooFinanceService> logger)
         {
             _httpClient = httpClient;
-            _httpClient.DefaultRequestHeaders.Add("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36");
-            _httpClient.DefaultRequestHeaders.Add("Accept", "application/json");
+            _logger = logger;
+            if (!_httpClient.DefaultRequestHeaders.UserAgent.Any())
+            {
+                _httpClient.DefaultRequestHeaders.Add("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36");
+            }
+            if (!_httpClient.DefaultRequestHeaders.Accept.Any())
+            {
+                _httpClient.DefaultRequestHeaders.Add("Accept", "application/json");
+            }
         }
 
         public async Task<List<StockData>> GetHistoricalDataAsync(string ticker)
         {
-            var url = $"https://query1.finance.yahoo.com/v8/finance/chart/{ticker}?range=1y&interval=1d";
-            var response = await _httpClient.GetStringAsync(url);
+            if (string.IsNullOrWhiteSpace(ticker))
+            {
+                throw new ArgumentException("El ticker no puede estar vacío.", nameof(ticker));
+            }
 
+            var normalizedTicker = ticker.Trim().ToUpperInvariant();
+            var encodedTicker = Uri.EscapeDataString(normalizedTicker);
+            var url = $"https://query1.finance.yahoo.com/v8/finance/chart/{encodedTicker}?range=1y&interval=1d";
+
+            using var httpResponse = await _httpClient.GetAsync(url);
+            if (!httpResponse.IsSuccessStatusCode)
+            {
+                throw new InvalidOperationException($"Yahoo Finance devolvió HTTP {(int)httpResponse.StatusCode} para el ticker '{normalizedTicker}'.");
+            }
+
+            var response = await httpResponse.Content.ReadAsStringAsync();
             var json = JObject.Parse(response);
-            var result = json["chart"]["result"][0];
-            var timestamps = result["timestamp"].ToObject<List<long>>();
-            var quote = result["indicators"]["quote"][0];
 
-            var open = quote["open"].ToObject<List<float?>>();
-            var close = quote["close"].ToObject<List<float?>>();
-            var high = quote["high"].ToObject<List<float?>>();
-            var low = quote["low"].ToObject<List<float?>>();
-            var volume = quote["volume"].ToObject<List<float?>>();
+            var apiError = json["chart"]?["error"]?["description"]?.ToString();
+            if (!string.IsNullOrWhiteSpace(apiError))
+            {
+                throw new InvalidOperationException($"Yahoo Finance reportó un error para '{normalizedTicker}': {apiError}");
+            }
 
-            var historicalData = new List<StockData>();
+            var result = json["chart"]?["result"]?.FirstOrDefault();
+            var timestamps = result?["timestamp"]?.ToObject<List<long>>();
+            var quote = result?["indicators"]?["quote"]?.FirstOrDefault();
 
-            for (int i = 0; i < timestamps.Count; i++)
+            var open = quote?["open"]?.ToObject<List<float?>>();
+            var close = quote?["close"]?.ToObject<List<float?>>();
+            var high = quote?["high"]?.ToObject<List<float?>>();
+            var low = quote?["low"]?.ToObject<List<float?>>();
+            var volume = quote?["volume"]?.ToObject<List<float?>>();
+
+            if (timestamps == null || timestamps.Count == 0 || open == null || close == null || high == null || low == null || volume == null)
+            {
+                throw new InvalidOperationException($"No se encontraron datos históricos válidos para el ticker '{normalizedTicker}'.");
+            }
+
+            var historicalData = new List<StockData>(timestamps.Count);
+            var count = new[] { timestamps.Count, open.Count, close.Count, high.Count, low.Count, volume.Count }.Min();
+
+            for (int i = 0; i < count; i++)
             {
                 if (close[i] == null) continue;
 
@@ -49,6 +84,11 @@ namespace ProyectoBolsaML.Services
                 });
             }
 
+            if (historicalData.Count == 0)
+            {
+                throw new InvalidOperationException($"El historial de precios está vacío para el ticker '{normalizedTicker}'.");
+            }
+
             CalculateIndicators(historicalData);
 
             return historicalData;
@@ -56,14 +96,13 @@ namespace ProyectoBolsaML.Services
 
         private void CalculateIndicators(List<StockData> data)
         {
-            if (data.Count < 50) return;
-
-
-            for (int i = 49; i < data.Count; i++)
+            if (data.Count >= 50)
             {
-                data[i].SMA50 = data.Skip(i - 49).Take(50).Average(d => d.Close);
+                for (int i = 49; i < data.Count; i++)
+                {
+                    data[i].SMA50 = data.Skip(i - 49).Take(50).Average(d => d.Close);
+                }
             }
-
 
             if (data.Count < 15) return;
             double gain = 0, loss = 0;
@@ -91,22 +130,34 @@ namespace ProyectoBolsaML.Services
             }
         }
 
-        public async Task<float> GetCurrentWorldStabilityVixAsync()
+        public async Task<float?> GetCurrentWorldStabilityVixAsync()
         {
             try
             {
-                var url = $"https://query1.finance.yahoo.com/v8/finance/chart/^VIX?range=1d&interval=1d";
-                var response = await _httpClient.GetStringAsync(url);
-                var json = Newtonsoft.Json.Linq.JObject.Parse(response);
+                const string url = "https://query1.finance.yahoo.com/v8/finance/chart/%5EVIX?range=1d&interval=1d";
+                using var httpResponse = await _httpClient.GetAsync(url);
+                if (!httpResponse.IsSuccessStatusCode)
+                {
+                    _logger.LogWarning("No se pudo obtener el índice VIX: HTTP {StatusCode}.", (int)httpResponse.StatusCode);
+                    return null;
+                }
 
-                var quote = json["chart"]["result"][0]["indicators"]["quote"][0];
-                var close = quote["close"].ToObject<List<float?>>();
+                var response = await httpResponse.Content.ReadAsStringAsync();
+                var json = JObject.Parse(response);
+                var close = json["chart"]?["result"]?.FirstOrDefault()?["indicators"]?["quote"]?.FirstOrDefault()?["close"]?.ToObject<List<float?>>();
+                var latestVix = close?.LastOrDefault(c => c != null);
 
-                return close.LastOrDefault(c => c != null) ?? 0f;
+                if (latestVix == null)
+                {
+                    _logger.LogWarning("La respuesta de Yahoo Finance para VIX no incluyó un precio de cierre válido.");
+                }
+
+                return latestVix;
             }
-            catch
+            catch (Exception ex)
             {
-                return 20f; 
+                _logger.LogWarning(ex, "Error al consultar el índice VIX en Yahoo Finance.");
+                return null;
             }
         }
     }

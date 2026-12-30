@@ -5,6 +5,6 @@ namespace ProyectoBolsaML.Services.Interfaces
     public interface IStockDataService
     {
         Task<List<StockData>> GetHistoricalDataAsync(string ticker);
-        Task<float> GetCurrentWorldStabilityVixAsync();
+        Task<float?> GetCurrentWorldStabilityVixAsync();
     }
 }
